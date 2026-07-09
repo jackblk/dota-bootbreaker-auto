@@ -223,17 +223,15 @@ def detect_ball(image, cart: tuple[int, int] | None = None) -> tuple[int, int] |
 # Aim-dot search band (fractions of region height): below the bricks, above the
 # cart body. Exposed so the debug overlay can draw the same band.
 _AIM_BAND = (0.52, 0.83)
+_AIM_SWEEP = 55  # sweep launch angle over +/- this many degrees from vertical
+_AIM_PERP_TOL = 18  # px: a warm dot within this of the cart ray counts as on-aim
+_AIM_MIN_INLIERS = 3  # need this many collinear-with-cart dots to trust an aim
 
 
-def aim_fit(image):
-    """Fit the launch-trajectory aim line. Returns (angle, pts, unit):
-      angle - degrees from vertical (0 = straight up, + right, - left), or None
-              if fewer than 3 aim dots were found;
-      pts   - the detected aim-dot centroids [(x, y), ...] (region-local);
-      unit  - the fitted direction unit vector (vx, vy) oriented up, or None.
-    The dots are small warm blobs in the empty band between the lowest bricks
-    and the cart. Only meaningful during the THROW BOOT phase.
-    """
+def _aim_dots(image):
+    """Warm candidate dots in the aim band: small warm blobs (region-local
+    centroids). Area floor is low (6) because the launch trajectory fades from
+    yellow near the bricks to dim orange/red near the cart."""
     h = image.shape[0]
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, (0, 120, 150), (30, 255, 255))
@@ -243,7 +241,7 @@ def aim_fit(image):
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     pts = []
     for c in contours:
-        if cv2.contourArea(c) < 8:
+        if cv2.contourArea(c) < 6:
             continue
         _, _, bw, bh = cv2.boundingRect(c)
         if bw > 30 or bh > 30:  # dots are small; skip bricks/blobs
@@ -252,15 +250,56 @@ def aim_fit(image):
         if m["m00"] == 0:
             continue
         pts.append((m["m10"] / m["m00"], m["m01"] / m["m00"]))
-    if len(pts) < 3:
+    return pts
+
+
+def aim_fit(image):
+    """Fit the launch-trajectory aim line, anchored to the cart. Returns
+    (angle, pts, unit):
+      angle - degrees from vertical (0 = straight up, + right, - left), or None
+              if the aim ray can't be found;
+      pts   - the on-aim dot centroids [(x, y), ...] (region-local);
+      unit  - the fitted direction unit vector (vx, vy) oriented up, or None.
+
+    Why cart-anchored, not a plain line fit: the aim band is full of warm
+    bricks (same hue AND brightness as the aim dots, and they move every level),
+    so a total-least-squares fit over all warm dots gets dragged horizontal by
+    the brick row and reads ~90deg even when the aim is near vertical. But the
+    aim ray ALWAYS emanates from the cart - a game invariant. So we sweep the
+    launch angle about the cart and pick the angle whose ray the most warm dots
+    line up on (a mini-RANSAC through a fixed point). A horizontal brick row
+    doesn't pass through the cart, so it can't win; a real aim column does.
+    Only meaningful during the THROW BOOT phase.
+    """
+    pts = _aim_dots(image)
+    cart = detect_cart(image)
+    if cart is None or len(pts) < _AIM_MIN_INLIERS:
         return None, pts, None
-    vx, vy = cv2.fitLine(
-        np.array(pts, dtype=np.float32), cv2.DIST_L2, 0, 0.01, 0.01
-    ).ravel()[:2]
-    if vy > 0:  # orient the direction vector to point up (decreasing y)
-        vx, vy = -vx, -vy
-    angle = float(np.degrees(np.arctan2(vx, -vy)))
-    return angle, pts, (float(vx), float(vy))
+    cx, cy = cart
+    above = [(px, py) for (px, py) in pts if py < cy]  # aim rises from the cart
+    if len(above) < _AIM_MIN_INLIERS:
+        return None, pts, None
+    best = None  # (inlier_count, -mean_perp, angle, inliers, unit)
+    for deg in range(-_AIM_SWEEP, _AIM_SWEEP + 1):
+        rad = np.radians(deg)
+        dx, dy = np.sin(rad), -np.cos(rad)  # ray direction, pointing up
+        inliers, perp_sum = [], 0.0
+        for (px, py) in above:
+            perp = abs((px - cx) * dy - (py - cy) * dx)  # dist to ray thru cart
+            if perp <= _AIM_PERP_TOL:
+                inliers.append((px, py))
+                perp_sum += perp
+        if len(inliers) < _AIM_MIN_INLIERS:
+            continue
+        mean_perp = perp_sum / len(inliers)
+        # Prefer more inliers, then a tighter fit, then closer to vertical.
+        score = (len(inliers), -mean_perp, -abs(deg))
+        if best is None or score > best[0]:
+            best = (score, float(deg), inliers, (float(dx), float(dy)))
+    if best is None:
+        return None, pts, None
+    _, angle, inliers, unit = best
+    return angle, inliers, unit
 
 
 def detect_aim_angle(image) -> float | None:

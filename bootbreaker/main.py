@@ -23,6 +23,7 @@ _AIM_STEP_HOLD = 0.05  # seconds to hold A/D per correction pulse
 _AIM_SETTLE = 0.04  # seconds after releasing before re-reading (let the aim update)
 _AIM_MAX_ADJUST = 40  # max correction pulses before throwing anyway
 _AIM_SAMPLE_DELAY = 0.02  # seconds between re-reads when the aim isn't visible yet
+_REGION_RETRY_DELAY = 0.5  # seconds between play-region detection attempts
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -42,11 +43,28 @@ class _Toggle:
         print("[bootbreaker] " + ("RUNNING" if self.running else "PAUSED"))
 
 
-def _ensure_region() -> dict:
+def _ensure_region(toggle: "_Toggle") -> dict | None:
+    """Auto-detect the play region, retrying until it's found. Detection fails
+    transiently (Dota not yet foregrounded, a loading/transition frame), so we
+    keep trying instead of crashing. Returns None if the user pauses (F8) before
+    it's found - the main loop then idles until F8 resumes and tries again.
+    Ctrl+C still quits (KeyboardInterrupt propagates through the sleep)."""
     print("[bootbreaker] detecting play region...")
-    region = capture.detect_region()
-    print(f"[bootbreaker] region: {region}")
-    return region
+    attempt = 0
+    while toggle.running:
+        try:
+            region = capture.detect_region()
+        except RuntimeError:
+            attempt += 1
+            if attempt == 1 or attempt % 10 == 0:
+                print("[bootbreaker] play area not found yet - make sure Dota "
+                      "Bootbreaker is visible and windowed. Retrying... "
+                      "(Ctrl+C to quit)")
+            time.sleep(_REGION_RETRY_DELAY)
+            continue
+        print(f"[bootbreaker] region: {region}")
+        return region
+    return None  # paused before detection succeeded
 
 
 def _launch(controller: Controller, region: dict, debug: bool = False) -> None:
@@ -231,7 +249,9 @@ def main(argv: list[str] | None = None) -> None:
                 continue
 
             if region is None:
-                region = _ensure_region()
+                region = _ensure_region(toggle)
+                if region is None:
+                    continue  # paused during detection; idle until F8 resumes
 
             frame = capture.grab_play(region)
             action = bot.step(frame)

@@ -3,6 +3,8 @@ import os
 import cv2
 import pytest
 
+from bootbreaker import detect
+
 DOCS = os.path.join(os.path.dirname(__file__), "..", "docs")
 PLAY_REGION = {"left": 225, "top": 150, "width": 830, "height": 1080}
 
@@ -55,3 +57,27 @@ def crop_region():
         return img[r["top"]:r["top"] + r["height"], r["left"]:r["left"] + r["width"]]
 
     return _crop
+
+
+@pytest.fixture
+def aiming_live_img():
+    # A real full-screen throw frame: near-vertical aim (tilted left) over a full
+    # brick field. The warm bricks sit in the aim band and outnumber the aim
+    # dots, so a naive fit reads horizontal. Regression frame for cart-anchored
+    # aim detection.
+    return _load("aiming-1080p.png")
+
+
+@pytest.fixture
+def pipeline_field():
+    # Replicates the runtime capture pipeline on a raw full-screen frame:
+    # auto-detect the play region, crop to it, normalize to canonical width.
+    from bootbreaker import capture
+
+    def _field(img):
+        r = detect.detect_play_region(img)
+        assert r is not None, "play region not detected"
+        crop = img[r["top"]:r["top"] + r["height"], r["left"]:r["left"] + r["width"]]
+        return capture.normalize(crop)
+
+    return _field

@@ -152,6 +152,15 @@ def test_detect_aim_angle_none_without_dots(main_img, crop_region):
     assert detect.detect_aim_angle(crop_region(main_img)) is None
 
 
+def test_detect_aim_angle_live_ignores_brick_row(aiming_live_img, pipeline_field):
+    # Real throw frame through the full capture pipeline. The aim ray is tilted
+    # ~-34deg (up-left); the warm brick row in the band must NOT drag the fit to
+    # horizontal (the old total-least-squares fit read ~+84deg here).
+    angle = detect.detect_aim_angle(pipeline_field(aiming_live_img))
+    assert angle is not None
+    assert -45 <= angle <= -22, angle
+
+
 def test_aim_fit_exposes_dots_and_direction(aim_img, crop_region):
     # The overlay needs the raw dots + fitted direction, not just the angle.
     angle, pts, unit = detect.aim_fit(crop_region(aim_img))

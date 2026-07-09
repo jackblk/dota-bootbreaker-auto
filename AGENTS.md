@@ -57,6 +57,12 @@ Build: `hatchling`, `packages = ["bootbreaker"]`.
   run** (first F8 resume) via `detect.detect_play_region`, then reused for the
   session. There is **no `config.json`** — nothing to go stale across
   resolution / DPI / UI-scale changes.
+- `main._ensure_region` **retries detection in a loop** (`_REGION_RETRY_DELAY`
+  s apart) instead of crashing when the region isn't found — detection fails
+  transiently (Dota not yet foregrounded, a loading/transition frame). It bails
+  (returns None) if the user pauses with F8 mid-search, so the loop idles until
+  F8 resumes; Ctrl+C still quits. `capture.detect_region` itself still raises
+  (its contract is unchanged); the retry lives in main.
 - Every grabbed frame goes through `capture.grab_play` → `capture.normalize`,
   which resizes it to a **canonical 830-px width** (`_CANON_WIDTH`) before any
   detection. So the whole pipeline (ball, cart, aim, key-icon template) always
@@ -146,11 +152,26 @@ Build: `hatchling`, `packages = ["bootbreaker"]`.
     won't match — that's expected; runtime input is always a fullscreen grab.
   - `tmp/diag_region.py` recaptures the fixture + draws the corner matches.
 - **Aim angle** (`aim_fit` + its wrapper `detect_aim_angle`, used by `_launch`):
-  warm dots in the band y∈[0.52,0.83] (`_AIM_BAND`, below bricks, above cart),
-  area≥8, small (skip bricks), `fitLine`, returns signed degrees from vertical
-  (0 = straight up). None if <3 dots. `aim_fit` also returns the raw dots + the
-  fitted unit vector for the debug aim overlay; `detect_aim_angle` is the thin
-  angle-only wrapper.
+  **cart-anchored**, NOT a plain line fit. `_aim_dots` collects small warm blobs
+  in the band y∈[0.52,0.83] (`_AIM_BAND`, area≥6 — low, because the trajectory
+  fades yellow→dim orange/red toward the cart). Then `aim_fit` sweeps the launch
+  angle over ±`_AIM_SWEEP=55°` about the **cart centroid** and keeps the angle
+  whose ray-through-the-cart the most dots sit on (within `_AIM_PERP_TOL=18`px),
+  needing ≥`_AIM_MIN_INLIERS=3`; returns signed degrees from vertical (0 =
+  straight up), the on-aim inlier dots, and the unit vector (for the debug
+  overlay). `detect_aim_angle` is the thin angle-only wrapper.
+  - **Why cart-anchored and NOT `fitLine` over all warm dots (the old bug):**
+    the band is full of warm bricks that are the **same hue AND brightness** as
+    the aim dots (so no color/value threshold separates them) and **move every
+    level**. A total-least-squares `fitLine` got dragged horizontal by the brick
+    row and read ~+84° even when the real aim was near vertical — worst exactly
+    near vertical, where the aim's own x-variance is tiny. The aim ray ALWAYS
+    emanates from the cart (a game invariant), so a mini-RANSAC through that
+    fixed point rejects the horizontal brick row (it doesn't pass through the
+    cart) and locks onto the real aim column. Regression frame:
+    `docs/aiming-1080p.png` (full-screen throw, aim ~-34° over a full brick
+    field), tested end-to-end through the capture pipeline in `test_detect.py`.
+    `tmp/diag_aim_live.py` recaptures + draws it.
 - **Pre-throw prompt** (`detect_prethrow`): the "LOCK CART POSITION" and "THROW
   BOOT" states both show the same grey ␣ space-bar key icon. It's a dull-grey
   sprite (hard to color-threshold, and a joker decoration at the right edge is
