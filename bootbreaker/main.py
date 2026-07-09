@@ -5,7 +5,7 @@ import time
 
 import keyboard
 
-from bootbreaker import capture, config, detect
+from bootbreaker import capture, detect
 from bootbreaker.bot import Bot
 from bootbreaker.input import Controller
 
@@ -28,9 +28,6 @@ _AIM_SAMPLE_DELAY = 0.02  # seconds between re-reads when the aim isn't visible 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="bootbreaker", description=__doc__)
     parser.add_argument("--debug", action="store_true", help="show detection window")
-    parser.add_argument(
-        "--recalibrate", action="store_true", help="force play-region re-detection"
-    )
     return parser
 
 
@@ -45,12 +42,10 @@ class _Toggle:
         print("[bootbreaker] " + ("RUNNING" if self.running else "PAUSED"))
 
 
-def _ensure_region(recalibrate: bool) -> dict:
-    region = None if recalibrate else config.load_config()
-    if region is None:
-        print("[bootbreaker] calibrating play region...")
-        region = capture.calibrate(config.DEFAULT_CONFIG_PATH)
-        print(f"[bootbreaker] region: {region}")
+def _ensure_region() -> dict:
+    print("[bootbreaker] detecting play region...")
+    region = capture.detect_region()
+    print(f"[bootbreaker] region: {region}")
     return region
 
 
@@ -66,7 +61,7 @@ def _launch(controller: Controller, region: dict, debug: bool = False) -> None:
     samples: list[float] = []
     angle = None
     for _ in range(_AIM_MAX_ADJUST):
-        frame = capture.grab(region)
+        frame = capture.grab_play(region)
         angle, pts, unit = detect.aim_fit(frame)
         if debug:
             _draw_aim_debug(frame, detect.detect_cart(frame), angle, pts, unit)
@@ -236,9 +231,9 @@ def main(argv: list[str] | None = None) -> None:
                 continue
 
             if region is None:
-                region = _ensure_region(args.recalibrate)
+                region = _ensure_region()
 
-            frame = capture.grab(region)
+            frame = capture.grab_play(region)
             action = bot.step(frame)
 
             if action == "launch":

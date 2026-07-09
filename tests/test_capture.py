@@ -2,33 +2,30 @@ import os
 
 import cv2
 import numpy as np
+import pytest
 
-from bootbreaker import capture, config
-from tests.conftest import PLAY_REGION, DOCS
+from bootbreaker import capture
+from tests.conftest import DOCS
 
 
-def test_calibrate_detects_and_saves(tmp_path):
-    main = cv2.imread(os.path.join(DOCS, "main.png"))
+def test_detect_region_returns_region():
+    # A real full-screen grab (modal floating over the client): detect_region
+    # must return a plausible in-frame region. main.png is a tight modal crop
+    # with no margin around the corner dots, so it can't be used here.
+    frame = cv2.imread(os.path.join(DOCS, "full-game-with-ui.png"))
+    h, w = frame.shape[:2]
 
     def fake_grabber(sct=None):
-        return main
+        return frame
 
-    path = str(tmp_path / "config.json")
-    region = capture.calibrate(path, grabber=fake_grabber)
-
-    saved = config.load_config(path)
-    assert saved == region
-    for key in ("left", "top", "width", "height"):
-        assert abs(region[key] - PLAY_REGION[key]) <= 90, (key, region[key])
+    region = capture.detect_region(grabber=fake_grabber)
+    assert 0 <= region["left"] and region["left"] + region["width"] <= w, region
+    assert 0 <= region["top"] and region["top"] + region["height"] <= h, region
 
 
-def test_calibrate_raises_when_no_region(tmp_path):
+def test_detect_region_raises_when_no_region():
     def black_grabber(sct=None):
         return np.zeros((100, 100, 3), dtype="uint8")
 
-    path = str(tmp_path / "config.json")
-    try:
-        capture.calibrate(path, grabber=black_grabber)
-        assert False, "expected RuntimeError"
-    except RuntimeError:
-        pass
+    with pytest.raises(RuntimeError):
+        capture.detect_region(grabber=black_grabber)

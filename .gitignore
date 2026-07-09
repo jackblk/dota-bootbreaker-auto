@@ -1,6 +1,3 @@
-# per-machine config — never commit
-config.json
-
 # python
 __pycache__/
 *.py[cod]

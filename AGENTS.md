@@ -11,7 +11,7 @@ no other objectives matter.
 - **Use `uv` for everything.** Deps live in `pyproject.toml`.
 - **Do NOT pin versions** — always use latest.
 - **Keep it lean** — only add a dependency if actually needed.
-- Run: `uv run python -m bootbreaker` (add `--debug` or `--recalibrate`).
+- Run: `uv run python -m bootbreaker` (add `--debug`).
 - Tests: `uv run pytest` (currently ~43 tests, all passing).
 
 ## Scope: fully autonomous (auto-throw + tracking)
@@ -51,18 +51,22 @@ detection), `pydirectinput` (scancode key output — works in games where normal
 key injection doesn't), `keyboard` (global F8 hotkey). Dev: `pytest`.
 Build: `hatchling`, `packages = ["bootbreaker"]`.
 
-## Config (per-machine, git-ignored)
+## Play region (auto-detected every run, not persisted)
 
-- `config.json` holds the play region `{left, top, width, height}`. It is
-  **git-ignored** — different on every machine (different resolution/DPI).
-- `config.example.json` is the committed template.
-- `bootbreaker/config.py` loads/saves `config.json` (`DEFAULT_CONFIG_PATH`).
-- First run (or `--recalibrate`) auto-detects the region via
-  `detect.detect_play_region` and saves it.
+- The play region `{left, top, width, height}` is **auto-detected fresh on each
+  run** (first F8 resume) via `detect.detect_play_region`, then reused for the
+  session. There is **no `config.json`** — nothing to go stale across
+  resolution / DPI / UI-scale changes.
+- Every grabbed frame goes through `capture.grab_play` → `capture.normalize`,
+  which resizes it to a **canonical 830-px width** (`_CANON_WIDTH`) before any
+  detection. So the whole pipeline (ball, cart, aim, key-icon template) always
+  runs at the scale it was tuned at — detection is resolution-independent and
+  all pixel thresholds stay valid. Detection coords are in canonical space,
+  which is self-consistent (the bot only compares target-vs-cart relatively).
 
 ## Architecture / files
 
-- `bootbreaker/main.py` — CLI (`--debug`, `--recalibrate`), F8 pause toggle,
+- `bootbreaker/main.py` — CLI (`--debug`), F8 pause toggle,
   and the capture→decide→act loop. Each frame: `bot.step()` returns
   "launch"/"left"/"right"/"hold"; `"launch"` runs `_launch()` (lock+aim+throw)
   then `bot.prime_playing()`, otherwise the loop holds `A`/`D` or releases keys.
@@ -72,8 +76,10 @@ Build: `hatchling`, `packages = ["bootbreaker"]`.
   window shows the **aim overlay**: detected aim dots (yellow), the fitted aim
   line (magenta), the search band (grey), and a true-vertical reference at the
   cart (green) — magenta not parallel to green means the throw isn't straight up.
-- `bootbreaker/capture.py` — `grab(region, sct)`, `grab_fullscreen`,
-  `calibrate(config_path, grabber)` (auto-detects + saves; raises if not found).
+- `bootbreaker/capture.py` — `grab(region, sct)`, `normalize(image)` (resize to
+  canonical 830-px width), `grab_play(region, sct)` (grab + normalize — used at
+  every capture site), `grab_fullscreen`, `detect_region(grabber)` (auto-detects
+  and returns the region; no save; raises if not found).
 - `bootbreaker/detect.py` — **the most-iterated, most-fragile file.** HSV
   color detection of region, ball, cart, aim angle. See notes below.
 - `bootbreaker/strategy.py` — pure functions: `decide_move(target_x, cart_x,
@@ -119,11 +125,26 @@ Build: `hatchling`, `packages = ["bootbreaker"]`.
     unknown.
   - Validated across 9 real playing frames + 3 no-ball frames (parametrized in
     `tests/test_detect.py`). Zero false positives.
-- **Play region** (`detect_play_region`) is **panel-anchored**: the gold
-  BOOTS/LEVEL/SCORE top panel is the widest gold structure in the top 17%;
-  the play field is derived from fixed ratios of the panel width
-  (`_PLAY_LEFT_OFF`, `_PLAY_TOP_OFF`, `_PLAY_WIDTH`, `_PLAY_HEIGHT`). The
-  outer frame is a dark rope, NOT bright gold — don't detect on that.
+- **Play region** (`detect_play_region`) is **corner-anchored, two-stage**:
+  (1) multi-scale template-match the popup modal's four **corner dots** on the
+  raw full frame — the tan (`#927763`) bracket dots at tl/bl/br and the dark X
+  close button at tr (`corner_{tl,tr,bl,br}.png`, `_match_corner`, scales
+  `_CORNER_SCALES`, peak ≥ `_CORNER_THRESHOLD`); need ≥`_MIN_CORNERS` (3 of 4)
+  to reconstruct the modal bbox (mean of the corner centres per edge), rejected
+  if the modal isn't ~square (`_MODAL_ASPECT`, catches a mis-matched corner).
+  (2) inset the modal by fixed game-UI ratios (`_FIELD_FROM_MODAL`) to the play
+  field, so ball/cart detection runs on the field only — not the curtains/joker
+  in the modal margins (which cause false positives).
+  - Why corners, not the old gold-panel anchor: with the Dota client visible
+    behind the popup (it always is), the client's full-width gold menu bar
+    merges into the gold mask and swamps the panel, blowing the region
+    off-screen. Corner dots are distinctive *shapes*, so template matching finds
+    them regardless of chrome. Multi-scale because the popup's pixel size scales
+    with monitor resolution (templates captured on a 2560-wide frame).
+  - Needs the **whole modal in frame** (a real full-screen grab). A tight modal
+    crop (e.g. legacy `docs/main.png`) has no margin around the corner dots and
+    won't match — that's expected; runtime input is always a fullscreen grab.
+  - `tmp/diag_region.py` recaptures the fixture + draws the corner matches.
 - **Aim angle** (`aim_fit` + its wrapper `detect_aim_angle`, used by `_launch`):
   warm dots in the band y∈[0.52,0.83] (`_AIM_BAND`, below bricks, above cart),
   area≥8, small (skip bricks), `fitLine`, returns signed degrees from vertical
@@ -136,9 +157,10 @@ Build: `hatchling`, `packages = ["bootbreaker"]`.
   more grey), so we **template-match** it: `bootbreaker/key_icon.png` (56×60,
   extracted from `main.png`) matched in band y[0.5,0.72] with
   `TM_CCOEFF_NORMED`. Scores ~1.0 in pre-throw frames vs ~0.6 mid-play; threshold
-  `_PRETHROW_THRESHOLD=0.8`. Template loaded lazily + cached. NOTE: relies on the
-  popup rendering at a consistent pixel scale (region ~830 wide on both the test
-  screenshots and the user's 2559×1439 shot — verified). `tmp/verify_keyicon.py`.
+  `_PRETHROW_THRESHOLD=0.8`. Template loaded lazily + cached. NOTE: frames are
+  normalized to a canonical 830-px width (`capture.normalize`) before matching,
+  so the fixed-scale template works at any resolution — the popup's rendered
+  pixel size no longer has to match the reference. `tmp/verify_keyicon.py`.
 - **Cart** (`detect_cart`): red mask (two HSV ranges — red wraps the hue
   circle) in the bottom `strip_frac=0.25`. The red top is **split into two
   blocks** by the central ornament; keep all blocks ≥`_CART_PART_FRAC=0.4` of

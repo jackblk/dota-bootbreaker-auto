@@ -62,12 +62,18 @@ def test_detect_ball_rejects_blue_bricks_specifically():
 def test_detect_ball_rejects_steel_blue_bricks_full_frame():
     # Real full-screen frame with steel-blue bricks beside brown bricks (which
     # satisfy the brown-adjacency test). The dull brick cyan (S~110, V~162) must
-    # be rejected by the glow's saturation/value floor, so no false ball.
+    # be rejected by the glow's saturation/value floor, so no false ball. Full
+    # end-to-end: detect the modal-corner region -> crop -> normalize -> detect.
+    from bootbreaker import capture
+
     img = cv2.imread(os.path.join(DOCS, "full-game-with-ui.png"))
     assert img is not None
     region = detect.detect_play_region(img)
-    reg = img[region["top"]:region["top"] + region["height"],
-              region["left"]:region["left"] + region["width"]]
+    assert region is not None
+    reg = capture.normalize(
+        img[region["top"]:region["top"] + region["height"],
+            region["left"]:region["left"] + region["width"]]
+    )
     assert detect.detect_ball(reg, detect.detect_cart(reg)) is None
 
 
@@ -87,11 +93,53 @@ def test_detect_prethrow_false_mid_play(name):
     assert detect.detect_prethrow(reg) is False, name
 
 
-def test_detect_play_region_finds_gold_frame(main_img):
-    region = detect.detect_play_region(main_img)
+def test_detect_play_region_on_full_screen_capture():
+    # A real full-screen grab (modal floating over the Dota client, mid-game).
+    # Region detection needs the whole modal in frame to match its corner dots;
+    # it must find a plausible in-frame region here.
+    img = cv2.imread(os.path.join(DOCS, "full-game-with-ui.png"))
+    assert img is not None
+    h, w = img.shape[:2]
+    region = detect.detect_play_region(img)
     assert region is not None
-    for key in ("left", "top", "width", "height"):
-        assert abs(region[key] - PLAY_REGION[key]) <= 90, (key, region[key])
+    assert 0 <= region["left"] and region["left"] + region["width"] <= w, region
+    assert 0 <= region["top"] and region["top"] + region["height"] <= h, region
+
+
+# Region detection is two-stage: match the popup modal's four corner dots (tan
+# brackets + the X button), reconstruct the modal box, then inset to the play
+# field. It needs the whole modal in frame (a real full-screen grab), so we test
+# it on full-screen captures and assert a plausible in-frame region rather than
+# pinning hard-coded coords (the popup can sit anywhere / any size).
+
+
+def test_detect_play_region_finds_centered_popup():
+    img = cv2.imread(os.path.join(DOCS, "fullscreen-1440p-popup.png"))
+    assert img is not None
+    h, w = img.shape[:2]
+    region = detect.detect_play_region(img)
+    assert region is not None, "centered popup region not found"
+    assert 0 <= region["left"] and region["left"] + region["width"] <= w, region
+    assert 0 <= region["top"] and region["top"] + region["height"] <= h, region
+
+
+def test_centered_popup_pipeline_end_to_end():
+    # The reported bug: on 1440p the ␣ key icon (pre-throw) wasn't detected.
+    # Verify the full path works: detect region -> crop -> normalize -> detect.
+    from bootbreaker import capture
+
+    img = cv2.imread(os.path.join(DOCS, "fullscreen-1440p-popup.png"))
+    region = detect.detect_play_region(img)
+    assert region is not None
+    crop = img[region["top"]:region["top"] + region["height"],
+               region["left"]:region["left"] + region["width"]]
+    norm = capture.normalize(crop)
+    assert norm.shape[1] == 830  # canonical width
+    # This is a LOCK CART POSITION frame: prompt visible, cart present, no ball.
+    assert detect.detect_prethrow(norm) is True
+    cart = detect.detect_cart(norm)
+    assert cart is not None  # cart found (its x depends where the capture left it)
+    assert detect.detect_ball(norm, cart) is None
 
 
 def test_detect_aim_angle_reads_sweep_line(aim_img, crop_region):

@@ -9,14 +9,54 @@ _KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 # Larger kernel to merge the ball's fragmented glow ring into a single blob.
 _BALL_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
 
-# The play field is anchored on the ornate top panel (BOOTS/LEVEL/SCORE), which
-# is the widest gold structure at the very top of the arcade popup. These ratios
-# (relative to the panel's width) were measured from the reference screenshots
-# and are stable because the popup scales uniformly.
-_PLAY_LEFT_OFF = 0.037
-_PLAY_TOP_OFF = 0.166
-_PLAY_WIDTH = 0.920
-_PLAY_HEIGHT = 1.197
+# The play region is found in two stages, as the whole popup modal then the
+# play field inside it:
+#   1. Template-match the modal's four CORNER DOTS on the raw frame. The popup
+#      has a thin tan (#927763) frame whose corners carry a small round bracket
+#      dot (tl/bl/br); the top-right corner is the dark X close button. These
+#      are distinctive *shapes* at the modal's outer corners, so matching finds
+#      them cleanly regardless of the Dota client chrome behind the popup.
+#   2. Reconstruct the modal bbox from the matched corner centres, then inset by
+#      fixed ratios to the play field (so ball/cart detection runs on the field
+#      only, not the curtains/joker in the modal margins, which would otherwise
+#      produce false positives).
+#
+# Why corners and not the gold panel: the old anchor (largest gold contour /
+# top panel) was defeated whenever the Dota client is visible behind the popup
+# (it always is) — the client's full-width gold menu bar merges into the mask
+# and swamps the panel, blowing the region off-screen. Matching is multi-scale
+# because the popup's pixel size scales with monitor resolution (templates were
+# captured on a 2560-wide frame; scales <1 handle higher-res, >1 lower-res).
+_CORNER_FILES = {
+    "tl": "corner_tl.png",  # top-left tan bracket dot
+    "tr": "corner_tr.png",  # top-right X close button
+    "bl": "corner_bl.png",  # bottom-left tan bracket dot
+    "br": "corner_br.png",  # bottom-right tan bracket dot
+}
+_CORNER_TEMPLATES = None  # lazy {name: grayscale template}
+_CORNER_SCALES = (0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.25, 1.4, 1.6)
+_CORNER_THRESHOLD = 0.7  # min TM_CCOEFF_NORMED peak to trust a corner
+_MIN_CORNERS = 3  # need >=3 of 4 to reconstruct the rectangle
+_MIN_FIELD_PX = 100  # reject degenerate regions
+_MODAL_ASPECT = (0.85, 1.20)  # modal is ~square (w/h ~= 1.0); guards junk boxes
+# Play field as a fraction of the modal bbox (measured from a reference capture:
+# modal (644,90,1259,1256) -> field (864,202,832,1019)). Fixed game-UI geometry.
+_FIELD_FROM_MODAL = {"left": 0.1747, "top": 0.0892, "width": 0.6608, "height": 0.8113}
+
+
+def _corner_templates():
+    """Load + cache the four corner templates (grayscale). Missing files are
+    skipped, so a partial set still works as long as >=_MIN_CORNERS survive."""
+    global _CORNER_TEMPLATES
+    if _CORNER_TEMPLATES is None:
+        loaded = {}
+        for name, fn in _CORNER_FILES.items():
+            t = cv2.imread(os.path.join(os.path.dirname(__file__), fn),
+                           cv2.IMREAD_GRAYSCALE)
+            if t is not None:
+                loaded[name] = t
+        _CORNER_TEMPLATES = loaded
+    return _CORNER_TEMPLATES
 
 
 def _largest_contour(mask, min_area):
@@ -36,28 +76,68 @@ def _centroid(contour):
     return (int(m["m10"] / m["m00"]), int(m["m01"] / m["m00"]))
 
 
+def _match_corner(gray, tmpl):
+    """Best (score, cx, cy) for one corner template over all scales, with cx,cy
+    in full-frame coords. Scales the FRAME (template stays fixed size)."""
+    th, tw = tmpl.shape
+    best = (-1.0, 0.0, 0.0)
+    fh, fw = gray.shape
+    for s in _CORNER_SCALES:
+        interp = cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR
+        scaled = cv2.resize(gray, (round(fw * s), round(fh * s)), interpolation=interp)
+        if scaled.shape[0] < th or scaled.shape[1] < tw:
+            continue
+        res = cv2.matchTemplate(scaled, tmpl, cv2.TM_CCOEFF_NORMED)
+        _, mx, _, mloc = cv2.minMaxLoc(res)
+        if mx > best[0]:
+            best = (mx, (mloc[0] + tw / 2) / s, (mloc[1] + th / 2) / s)
+    return best
+
+
 def detect_play_region(image) -> dict | None:
-    """Find the inner play field by anchoring on the gold top panel."""
-    h = image.shape[0]
-    strip = image[0:int(0.17 * h), :]  # panel lives in the very top strip
-    hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
-    # Gold panel: yellow/orange hue, high saturation and value.
-    mask = cv2.inRange(hsv, (15, 90, 120), (40, 255, 255))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _KERNEL, iterations=2)
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
+    """Find the play field via the popup modal's four corner dots.
+
+    Multi-scale template-matches each corner dot (tl/bl/br tan brackets, tr X
+    button) on the raw frame, keeps those scoring >=_CORNER_THRESHOLD, and needs
+    >=_MIN_CORNERS of 4 to reconstruct the modal rectangle from the matched
+    centres. Then insets the modal by fixed ratios (_FIELD_FROM_MODAL) to the
+    play field. Robust to the Dota client chrome behind the popup, which defeated
+    the old gold anchor. Returns None if too few corners match or the modal box
+    is implausible (so main asks the user to make the popup visible, not use junk).
+    """
+    templates = _corner_templates()
+    if len(templates) < _MIN_CORNERS:
         return None
-    # The panel is the widest gold structure in the top strip.
-    px, py, pw, ph = max(
-        (cv2.boundingRect(c) for c in contours), key=lambda r: r[2] * r[3]
-    )
-    if pw < 100:  # nothing panel-like found
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    found = {}
+    for name, tmpl in templates.items():
+        score, cx, cy = _match_corner(gray, tmpl)
+        if score >= _CORNER_THRESHOLD:
+            found[name] = (cx, cy)
+    if len(found) < _MIN_CORNERS:
         return None
+    # Modal edges = mean of the corner centres that lie on each edge. With >=3 of
+    # 4 corners, every edge has at least one contributor.
+    lefts = [found[n][0] for n in ("tl", "bl") if n in found]
+    rights = [found[n][0] for n in ("tr", "br") if n in found]
+    tops = [found[n][1] for n in ("tl", "tr") if n in found]
+    bottoms = [found[n][1] for n in ("bl", "br") if n in found]
+    if not (lefts and rights and tops and bottoms):
+        return None
+    m_left, m_right = sum(lefts) / len(lefts), sum(rights) / len(rights)
+    m_top, m_bottom = sum(tops) / len(tops), sum(bottoms) / len(bottoms)
+    m_w, m_h = m_right - m_left, m_bottom - m_top
+    if m_w < _MIN_FIELD_PX or m_h < _MIN_FIELD_PX:
+        return None
+    # Modal is ~square; a bad aspect means a mis-matched corner corrupted the box.
+    if not (_MODAL_ASPECT[0] <= m_w / m_h <= _MODAL_ASPECT[1]):
+        return None
+    # Inset the modal to the play field.
     return {
-        "left": px + round(_PLAY_LEFT_OFF * pw),
-        "top": py + round(_PLAY_TOP_OFF * pw),
-        "width": round(_PLAY_WIDTH * pw),
-        "height": round(_PLAY_HEIGHT * pw),
+        "left": round(m_left + _FIELD_FROM_MODAL["left"] * m_w),
+        "top": round(m_top + _FIELD_FROM_MODAL["top"] * m_h),
+        "width": round(_FIELD_FROM_MODAL["width"] * m_w),
+        "height": round(_FIELD_FROM_MODAL["height"] * m_h),
     }
 
 

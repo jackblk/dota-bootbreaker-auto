@@ -21,7 +21,8 @@ uv run python -m bootbreaker --debug    # play with live overlay window
 ```
 
 Open Dota 2 and press **F8** to start/pause the bot (it starts paused).
-On first run it auto-detects the play region and saves it to `config.json`.
+The play region is auto-detected each run (no config file), so it works across
+resolutions and DPI/UI-scale changes with no setup.
 
 ## Test
 
